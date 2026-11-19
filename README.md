@@ -15,7 +15,12 @@ works across C++, Python, Fortran and (via search) Mathematica. Python is
 indexed with the stdlib `ast` module (static, nothing imported), giving
 qualified names, full signatures, docstrings, inheritance, re-exports,
 `self.x` instance attributes and config-key lookups; files that don't parse
-(e.g. Python 2) fall back to ctags. ctags is not run on data/markup formats
+(e.g. Python 2) fall back to ctags. With the optional `cpp` extra, C, C++ and
+Fortran get the same treatment via tree-sitter (syntax only: no build, no
+compiler flags, macros not expanded): qualified names (`ns::Class::method`,
+`Module::Subroutine`), signatures (Fortran arguments with their types and
+intents), doc comments, bases, declarations paired with their out-of-line
+definitions, `#include`/`use` as imports and a static call graph. ctags is not run on data/markup formats
 (JSON, YAML, XML, Markdown, …) or on `.m` files (Mathematica in HEP; ctags
 would misparse them as MatLab/Objective-C). JSON/YAML/TOML files are instead
 flattened into key paths with value types and samples.
@@ -31,6 +36,9 @@ uvx --from git+https://github.com/BSMArt-HEP/hep-index.git@v0.4.0 hep-index list
 # or install persistently (isolated venv, `hep-index` on PATH)
 uv tool install git+https://github.com/BSMArt-HEP/hep-index.git@v0.4.0
 hep-index list
+
+# with the C/C++/Fortran layer (tree-sitter wheels, no compiler needed)
+uv tool install "hep-index[cpp] @ git+https://github.com/BSMArt-HEP/hep-index.git@<tag>"
 ```
 
 Requirements: `uv`, Python ≥ 3.11, `ripgrep` (required for search),
@@ -75,11 +83,11 @@ Dev alternative (runs the live checkout): `"command": "uv", "args": ["run",
 |---|---|
 | `list_codebases()` | registered codebases, counts, git heads, staleness |
 | `search_code(query, codebase?, glob?, max?)` | ripgrep (regex) across all/selected codebases, labeled hits |
-| `find_symbol(name, codebase?, kind?)` | symbol lookup → definitions w/ file:line; Python hits carry qualname, signature, docstring summary, bases; dotted names (`pkg.mod.Class.meth`, re-exports like `pkg.Name`) resolve through imports |
-| `call_graph(name, codebase?, direction?)` | static Python call graph: what a function/method/class calls and who calls it, targets resolved through imports, re-exports, base classes and `self.attr = Ctor()` attribute types (so `self.RunManager.run_batch()` → `HEPRun.run_batch`); unresolvable `x.meth()` calls listed separately as possible callers |
+| `find_symbol(name, codebase?, kind?)` | symbol lookup → definitions w/ file:line; Python (and, with `[cpp]`, C/C++/Fortran) hits carry qualname, signature, doc summary, bases; dotted names (`pkg.mod.Class.meth`, re-exports like `pkg.Name`) resolve through imports, scoped ones (`ns::Class::meth`) directly; C/C++ declarations carry `defined_at` (the body's file:lines) |
+| `call_graph(name, codebase?, direction?)` | static call graph (Python; C/C++/Fortran with `[cpp]`, resolved through namespaces, classes and bases, Fortran `use` and generic interfaces): what a function/method/class calls and who calls it, targets resolved through imports, re-exports, base classes and `self.attr = Ctor()` attribute types (so `self.RunManager.run_batch()` → `HEPRun.run_batch`); unresolvable `x.meth()` calls listed separately as possible callers |
 | `config_keys(base?, codebase?, prefix?, data_prefix?)` | input-key schema: every `cfg["A"]["B"]` / `.get("B", default)` / `"B" in cfg["A"]` chain in the Python, merged with the key paths of the codebase's JSON/YAML/TOML example inputs — per key: defaults, consuming functions, example values, and status `read+set` / `read_only` / `set_only` (likely dead option or typo) |
 | `data_files(codebase?, glob?, has_key?)` | list JSON/YAML/TOML files (example inputs, templates) with top-level keys; `has_key="Codes/SModelS"` finds every example configuring SModelS. Files ≤64 kB are stored whole, so `read_file` serves them even without the checkout |
-| `outline(target, codebase?, include_private?)` | Python package/module/class API without reading source: members + signatures + summaries, submodules, re-exports, `__all__`, subclasses, full literal settings dicts |
+| `outline(target, codebase?, include_private?)` | package/module/class API without reading source: members + signatures + summaries, submodules, re-exports, `__all__`, subclasses, full literal settings dicts; with `[cpp]` also C++ classes and namespaces (merged across files), Fortran modules/types, and any C/C++/Fortran source file by path |
 | `read_file(path, offset?, limit?)` | numbered lines; or `center=/before=/after=` context window |
 | `index_codebase(path, name, version)` | agent may index a **local** dir (no network) |
 | `fetch_codebase(name, version?)` | agent may fetch a **catalog** package (curated URLs only) |
@@ -199,7 +207,8 @@ scratch, version is latest-LAST stable, notes name the hosting gotcha, and
 ```bash
 git clone git@github.com:BSMArt-HEP/hep-index.git && cd hep-index
 uv sync
-uv run pytest        # 133 tests, offline (file:// fixtures)
+uv run pytest        # 149 tests, offline (file:// fixtures; the dev group
+                     # includes the tree-sitter extra)
 uv run hep-index …   # CLI from the live checkout
 ```
 

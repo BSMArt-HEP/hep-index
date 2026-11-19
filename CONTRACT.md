@@ -342,3 +342,68 @@ argument parsing (no cwd auto-detection anywhere else):
   is no second resolution path.
 `--local` is a root-parser flag and must precede the subcommand. Default
 behaviour (no flag) is unchanged.
+
+---
+
+# v0.5 additions — C/C++/Fortran layer (maintainer, draft on feat/cpp-ast)
+
+## §tsast — `tsast.py` (optional extra `cpp`: tree-sitter + c/cpp/fortran grammars)
+```python
+available() -> bool                 # extra importable; False = feature off, no raise
+language_of(rel) -> "C" | "C++" | "Fortran" | None   # by suffix (.h -> C++)
+extract_file(root, rel) -> TsFileInfo | None          # None = unreadable
+link(infos, all_paths) -> (api, imports, calls)        # tuples for py_* tables
+```
+- Same tables as pyast (no parallel c_* tables): `py_api` gains two columns,
+  `lang` ("Python" | "C" | "C++" | "Fortran") and `defined_at`; py_modules
+  gets one row per C/C++/Fortran file (module = relative path); py_imports
+  holds `#include` (target = codebase-relative path when the header is in the
+  codebase, else as written, e.g. `<vector>`) and Fortran `use`; py_calls as
+  for Python. pyast rows have lang "Python", defined_at "".
+- Qualified names join scopes with "::" (`ns::Class::method`,
+  `Module::Subroutine`, `Host::Internal`); a file row's qualname is its
+  relative path (kind "file"). Kinds: C/C++ namespace, class, struct, union,
+  enum, function, method, attribute, variable, typedef, macro; Fortran module,
+  program, subroutine, function, type, attribute, method (type-bound),
+  interface, variable (module variables/parameters; private ones skipped).
+- Decorators carry C++ specifiers (virtual, static, inline, explicit,
+  constexpr, override, final, pure (= 0), default, delete), access
+  (private/protected) and Fortran prefixes (pure, elemental, recursive, ...);
+  "declaration_only" = a bodiless C/C++ function with no definition found.
+- Declaration/definition pairing (C/C++): rows with the same qualname, paired
+  by parameter types (+const), else one-to-one; ONE row stays, at the
+  declaration (its signature has the defaults, its doc wins), with
+  `defined_at = "path:first-last"` of the body; calls in the body are
+  recorded under the qualname.
+- Preprocessing before parsing, line numbers preserved: conditional blocks
+  keep one consistent branch (first branch; `#else` of `#if 0`), the rest
+  become comments; fixed-form Fortran (.f .F .for .f77 .ftn) is converted to
+  free form (col-1 comments, col-6 continuations, cols > 72 dropped).
+- Parse errors: declarations inside ERROR regions are still recovered where
+  the tree allows. A file with no errors ("clean") has its ctags rows in
+  `symbols` REPLACED by its tsast rows (kind file excluded), as for Python;
+  otherwise ctags rows stay in `symbols` and tsast rows go to py_api only.
+  Without ctags, tsast rows always go to `symbols`.
+- Calls: C/C++ `f()`, `ns::f()`, `this->f()`, `obj.f()`, `p->f()`, `new T`;
+  targets resolved (link) through the caller's class and bases, then
+  enclosing namespaces innermost first; receivers of `obj.f`/`p->f` are not
+  typed (target ""). Fortran `call f`, `call obj%f`, and `f(x)` in
+  expressions — the latter kept ONLY when it resolves to a function or
+  interface (else array/intrinsic); resolution case-insensitive through
+  internal procedures, the caller's hosts, used modules (transitively), then
+  external procedures.
+- Files > 2 MB skipped (generated matrix elements).
+
+## server.py changes
+- `_API_COLS` += lang, defined_at; hits/members carry `language` and
+  `defined_at` (absolute path in hits, relative in outline members).
+- Indexes built before v0.5 (no lang column) are served through a TEMP view
+  adding lang = 'Python', defined_at = '' — no reindex needed for Python.
+- find_symbol/call_graph: a name with "." or "::" is qualified; suffix match
+  tries both separators. call_graph bare names also match Fortran names
+  case-insensitively. outline: target kinds module, class, file, namespace,
+  struct, union, type, program, enum; a namespace merges members from every
+  file (members carry `path`); Fortran targets case-insensitive; C++ private
+  members hidden unless include_private. possible_callers also matches
+  `p->meth`, `x%meth`, and Fortran generic-interface calls.
+

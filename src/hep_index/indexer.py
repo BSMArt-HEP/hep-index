@@ -1,10 +1,12 @@
-"""Codebase indexer: ctags + Python-ast symbol extraction + file manifest into sqlite.
+"""Codebase indexer: ctags + Python-ast + tree-sitter symbol extraction + file manifest into sqlite.
 
 Contract (CONTRACT.md §indexer):
   build_index(entry, cache_root=None, ctags_bin="ctags") -> IndexStats
 Wipes and recreates index_dir(entry, cache_root) holding index.db + meta.json.
 Python files that parse are indexed by `pyast` (replacing their ctags rows);
-unparseable ones keep ctags rows.
+unparseable ones keep ctags rows. With the optional tree-sitter extra, C, C++
+and Fortran files are indexed by `tsast` into the same py_* tables (lang
+column); files that parse without errors have their ctags rows replaced too.
 JSON/YAML/TOML files are flattened to key paths by `datafiles` (small ones
 stored whole).
 Degraded mode: missing ctags binary -> only ast symbols, ctags_used=False, no raise.
@@ -23,16 +25,16 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-from hep_index import datafiles, pyast
+from hep_index import datafiles, pyast, tsast
 from hep_index.registry import CodebaseEntry, index_dir
 
 DEFAULT_EXCLUDES = [".git", "__pycache__", "*.pyc", "node_modules",
                     "*.o", "*.so", "*.a", "build", "dist"]
 
 _MAX_PY_BYTES = 2_000_000  # skip ast on huge (generated) python files
+_MAX_TS_BYTES = 2_000_000  # same for C/C++/Fortran (generated matrix elements)
 
-_SUFFIX_LANG = {".py": "Python", ".cpp": "C++", ".h": "C++", ".cc": "C++",
-                ".hpp": "C++", ".f90": "Fortran", ".f": "Fortran",
+_SUFFIX_LANG = {".py": "Python", **tsast._SUFFIX_LANG,
                 ".m": "Mathematica", ".json": "JSON", ".yaml": "YAML",
                 ".yml": "YAML", ".toml": "TOML"}
 
@@ -282,6 +284,25 @@ def build_index(entry: CodebaseEntry, cache_root=None,
         calls_raw.extend(c.as_tuple() for c in info.calls)
     call_rows = _canonical_calls(api_rows, mod_rows, imp_rows, calls_raw)
 
+    # C / C++ / Fortran via tree-sitter (optional extra): same tables, lang set
+    ts_infos = []
+    if tsast.available():
+        for rel, size, _ in file_rows:
+            if tsast.language_of(rel) is None or size > _MAX_TS_BYTES:
+                continue
+            tinfo = tsast.extract_file(root, rel)
+            if tinfo is None:
+                continue
+            ts_infos.append(tinfo)
+            if tinfo.clean:
+                parsed.add(rel)
+            mod_rows.append((rel, rel, "null"))
+    if ts_infos:
+        ts_api, ts_imp, ts_calls = tsast.link(ts_infos, [r for r, _, _ in file_rows])
+        api_rows.extend(ts_api)
+        imp_rows.extend(ts_imp)
+        call_rows.extend(ts_calls)
+
     # structured data files: key paths (+ whole content when small)
     df_rows, dk_rows = [], []  # data_files / data_keys
     for rel, size, _ in file_rows:
@@ -292,9 +313,13 @@ def build_index(entry: CodebaseEntry, cache_root=None,
                         int(dinfo.truncated), dinfo.content))
         dk_rows.extend(k.as_tuple(rel) for k in dinfo.keys)
 
+    ctags_paths = {r[2] for r in sym_rows}
     sym_rows = [r for r in sym_rows if r[2] not in parsed]
-    sym_rows.extend((r[1], r[2], r[3], r[4], "Python", r[7])
-                    for r in api_rows if r[2] != "module")
+    # ast rows for files that parsed cleanly, or that ctags did not cover
+    # (tree-sitter rows of a file with parse errors otherwise stay in py_api only)
+    sym_rows.extend((r[1], r[2], r[3], r[4], r[12], r[7]) for r in api_rows
+                    if (r[3] in parsed or r[3] not in ctags_paths) and r[2] != "file"
+                    and not (r[2] == "module" and r[12] == "Python"))
 
     # deterministic sorted inserts
     file_rows.sort()
@@ -322,7 +347,7 @@ def build_index(entry: CodebaseEntry, cache_root=None,
             con.execute("CREATE TABLE py_api(qualname TEXT, name TEXT, kind TEXT,"
                         " path TEXT, line INTEGER, end_line INTEGER, parent TEXT,"
                         " signature TEXT, doc TEXT, bases TEXT, decorators TEXT,"
-                        " value TEXT)")
+                        " value TEXT, lang TEXT, defined_at TEXT)")
             con.execute("CREATE INDEX idx_py_api_qualname ON py_api(qualname)")
             con.execute("CREATE INDEX idx_py_api_parent ON py_api(parent)")
             con.execute("CREATE INDEX idx_py_api_loc ON py_api(path, line)")
@@ -332,7 +357,7 @@ def build_index(entry: CodebaseEntry, cache_root=None,
             con.execute("CREATE TABLE py_imports(module TEXT, name TEXT,"
                         " target TEXT, line INTEGER)")
             con.execute("CREATE INDEX idx_py_imports ON py_imports(module, name)")
-            con.executemany("INSERT INTO py_api VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            con.executemany("INSERT INTO py_api VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             api_rows)
             con.executemany("INSERT INTO py_modules VALUES (?,?,?)", mod_rows)
             con.executemany("INSERT INTO py_imports VALUES (?,?,?,?)", imp_rows)

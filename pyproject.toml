@@ -11,10 +11,24 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "tree-sitter>=0.23",
+    "tree-sitter-c>=0.23",
+    "tree-sitter-cpp>=0.23",
+    "tree-sitter-fortran>=0.5",
+]
 
 [project.scripts]
 hep-index = "hep_index.cli:main"
+
+[project.optional-dependencies]
+cpp = [
+    "tree-sitter>=0.23",
+    "tree-sitter-c>=0.23",
+    "tree-sitter-cpp>=0.23",
+    "tree-sitter-fortran>=0.5",
+]
 
 [build-system]
 requires = ["hatchling"]

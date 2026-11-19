@@ -140,7 +140,21 @@ def _rg_word_search(root: Path, name: str, limit: int) -> list[tuple[str, int, s
 # ------------------------------------------------------------- python ast layer
 
 _API_COLS = ("qualname, name, kind, path, line, end_line, parent, signature,"
-             " doc, bases, decorators, value")
+             " doc, bases, decorators, value, lang, defined_at")
+_CONTAINER_KINDS = ("module", "class", "file", "namespace", "struct", "union",
+                    "type", "program", "enum")
+_CALLABLE_KINDS = ("function", "method", "class", "module", "subroutine",
+                   "program", "struct", "interface", "macro")
+
+
+def _qualified(name: str) -> bool:
+    """Python dotted (pkg.mod.f) or C/C++/Fortran scoped (ns::A::f) name."""
+    return "." in name or "::" in name
+
+
+def _suffix_patterns(name: str) -> list[str]:
+    """LIKE patterns for a qualname ending in `name`, either separator."""
+    return ["%." + name, "%::" + name]
 
 
 def _py_con(entry: registry.CodebaseEntry) -> sqlite3.Connection | None:
@@ -154,6 +168,10 @@ def _py_con(entry: registry.CodebaseEntry) -> sqlite3.Connection | None:
                    " AND name='py_api'").fetchone() is None:
         con.close()
         return None
+    cols = {r[1] for r in con.execute("PRAGMA table_info(py_api)")}
+    if "lang" not in cols:  # index predates tsast: Python only, same columns
+        con.execute("CREATE TEMP VIEW py_api AS SELECT *, 'Python' AS lang,"
+                    " '' AS defined_at FROM main.py_api")
     return con
 
 
@@ -226,8 +244,10 @@ def _resolve_dotted(con, dotted: str, kind: str | None = None,
 def _api_hit(entry, root: Path, r) -> dict:
     out = {"codebase": entry.id, "name": r["name"], "kind": r["kind"],
            "path": str(root / r["path"]), "line": r["line"],
-           "language": "Python", "signature": r["signature"],
+           "language": r["lang"], "signature": r["signature"],
            "qualname": r["qualname"], "summary": _summary(r["doc"])}
+    if r["defined_at"]:
+        out["defined_at"] = str(root / r["defined_at"])
     bases = json.loads(r["bases"] or "[]")
     if bases:
         out["bases"] = bases
@@ -241,7 +261,8 @@ def _api_hit(entry, root: Path, r) -> dict:
 
 def _dotted_symbols(entry, root: Path, name: str, kind: str | None,
                     limit: int) -> list[dict] | None:
-    """Dotted lookup (`pkg.mod.Class.meth`, `Class.meth`); None if no py index."""
+    """Qualified lookup (`pkg.mod.Class.meth`, `Class.meth`, `ns::A::f`,
+    `A::f`); None if no py index."""
     con = _py_con(entry)
     if con is None:
         return None
@@ -250,9 +271,9 @@ def _dotted_symbols(entry, root: Path, name: str, kind: str | None,
         if not rows:  # suffix match: "MCMC.NewScan" -> bsmart.scans.MCMC.NewScan
             kfilter = " AND kind = ?" if kind else ""
             rows = con.execute(
-                f"SELECT {_API_COLS} FROM py_api WHERE qualname LIKE ?{kfilter}"
-                f" ORDER BY path, line LIMIT ?",
-                ["%." + name] + ([kind] if kind else []) + [limit]).fetchall()
+                f"SELECT {_API_COLS} FROM py_api WHERE (qualname LIKE ? OR"
+                f" qualname LIKE ?){kfilter} ORDER BY path, line LIMIT ?",
+                _suffix_patterns(name) + ([kind] if kind else []) + [limit]).fetchall()
         return [_api_hit(entry, root, r) for r in rows[:limit]]
     finally:
         con.close()
@@ -267,7 +288,7 @@ def find_symbol_impl(name: str, codebase: str | None = None,
         root = Path(e.path)
         if not root.is_dir():
             continue
-        if "." in name:
+        if _qualified(name):
             hits = _dotted_symbols(e, root, name, kind, max_results - len(results))
             if hits:
                 results.extend(hits)
@@ -278,10 +299,11 @@ def find_symbol_impl(name: str, codebase: str | None = None,
             try:
                 for sym_name, sym_kind, rel, line, language, signature in rows:
                     api = None
-                    if con is not None and language == "Python":
+                    if con is not None:
                         api = con.execute(
                             f"SELECT {_API_COLS} FROM py_api WHERE path = ? AND"
-                            " line = ? AND name = ? AND kind != 'module'",
+                            " line = ? AND name = ? AND kind != 'file' AND NOT"
+                            " (kind = 'module' AND lang = 'Python')",
                             (rel, line, sym_name)).fetchone()
                     if api is not None:
                         results.append(_api_hit(e, root, api))
@@ -311,6 +333,8 @@ def find_symbol_impl(name: str, codebase: str | None = None,
 def _member(r) -> dict:
     m = {"name": r["name"], "kind": r["kind"], "line": r["line"],
          "signature": r["signature"], "summary": _summary(r["doc"])}
+    if r["defined_at"]:
+        m["defined_at"] = r["defined_at"]
     bases = json.loads(r["bases"] or "[]")
     if bases:
         m["bases"] = bases
@@ -328,7 +352,11 @@ def _subclasses(con, qualname: str, name: str, limit: int = 100) -> list[dict]:
     for r in con.execute(f"SELECT {_API_COLS} FROM py_api WHERE kind = 'class'"
                          " AND bases LIKE ? ORDER BY qualname", (f"%{name}%",)):
         bases = json.loads(r["bases"] or "[]")
-        if any(b.split("[", 1)[0].rsplit(".", 1)[-1] == name for b in bases):
+        if any(re.split(r"[\[<]", b, maxsplit=1)[0].replace("::", ".")
+               .rsplit(".", 1)[-1].strip().lower() == name.lower()
+               if r["lang"] == "Fortran" else
+               re.split(r"[\[<]", b, maxsplit=1)[0].replace("::", ".")
+               .rsplit(".", 1)[-1].strip() == name for b in bases):
             out.append({"qualname": r["qualname"], "path": r["path"],
                         "line": r["line"], "summary": _summary(r["doc"])})
             if len(out) >= limit:
@@ -340,24 +368,35 @@ def _outline_one(entry, root: Path, con, target: str, include_private: bool,
                  max_members: int) -> dict | None:
     budget = [_RESOLVE_BUDGET]  # shared across every resolution in this outline
     rows = _resolve_dotted(con, target, budget=budget)
-    rows = [r for r in rows if r["kind"] in ("module", "class")] or rows
+    rows = [r for r in rows if r["kind"] in _CONTAINER_KINDS] or rows
     if not rows:  # a file path relative to the root
         mod = con.execute("SELECT module FROM py_modules WHERE path = ?",
                           (target.removeprefix("./"),)).fetchone()
         if mod:
-            rows = _api_by_qualname(con, mod["module"], "module")
+            rows = [x for x in _api_by_qualname(con, mod["module"])
+                    if x["kind"] in ("module", "file")]
     if not rows:  # unique qualname suffix: "MCMC" -> bsmart.scans.MCMC
-        cand = con.execute(f"SELECT {_API_COLS} FROM py_api WHERE qualname LIKE ?"
-                           " AND kind IN ('module', 'class') LIMIT 2",
-                           ("%." + target,)).fetchall()
+        marks = ",".join("?" * len(_CONTAINER_KINDS))
+        cand = con.execute(f"SELECT {_API_COLS} FROM py_api WHERE (qualname LIKE ?"
+                           f" OR qualname LIKE ?) AND kind IN ({marks}) LIMIT 2",
+                           (*_suffix_patterns(target), *_CONTAINER_KINDS)).fetchall()
         if len(cand) == 1:
             rows = cand
+    if not rows:  # Fortran names are case-insensitive
+        cand = con.execute(f"SELECT {_API_COLS} FROM py_api WHERE lang = 'Fortran'"
+                           " AND qualname = ? COLLATE NOCASE", (target,)).fetchall()
+        rows = [r for r in cand if r["kind"] in _CONTAINER_KINDS] or cand
     if not rows:
         return None
     r = rows[0]
+    namespace = r["kind"] == "namespace"  # reopened in many files: merge them
+    if namespace:
+        rows = [r]
     out = {"codebase": entry.id, "qualname": r["qualname"], "kind": r["kind"],
            "path": str(root / r["path"]), "line": r["line"],
-           "signature": r["signature"], "doc": r["doc"]}
+           "language": r["lang"], "signature": r["signature"], "doc": r["doc"]}
+    if r["defined_at"]:
+        out["defined_at"] = str(root / r["defined_at"])
     if len(rows) > 1:
         out["also_defined_at"] = [f"{x['path']}:{x['line']}" for x in rows[1:]]
     bases = json.loads(r["bases"] or "[]")
@@ -374,30 +413,43 @@ def _outline_one(entry, root: Path, con, target: str, include_private: bool,
         if all_names is not None:
             out["__all__"] = all_names
 
-    def visible(name: str) -> bool:
+    def visible(name: str, decorators: str = "[]") -> bool:
         if include_private:
             return True
+        if "private" in json.loads(decorators or "[]"):  # C++ private: member
+            return False
         if all_names is not None:
             return name in all_names
-        return not _is_private(name)
+        return r["lang"] != "Python" or not _is_private(name)
 
     members: list[dict] = []
     seen: dict[str, dict] = {}  # name defined in several try/if branches
-    for m in con.execute(
+    if namespace:
+        mq = con.execute(f"SELECT {_API_COLS} FROM py_api WHERE parent = ?"
+                         " ORDER BY path, line", (r["qualname"],))
+    else:
+        mq = con.execute(
             f"SELECT {_API_COLS} FROM py_api WHERE parent = ? AND path = ?"
-            " AND kind != 'module' ORDER BY line", (r["qualname"], r["path"])):
-        if not visible(m["name"]):
+            " AND NOT (kind = 'module' AND lang = 'Python') ORDER BY line",
+            (r["qualname"], r["path"]))
+    for m in mq:
+        if not visible(m["name"], m["decorators"]):
             continue
-        if m["name"] in seen:
+        if m["name"] in seen and not namespace:
             seen[m["name"]].setdefault("redefined_at", []).append(m["line"])
             continue
-        seen[m["name"]] = _member(m)
-        members.append(seen[m["name"]])
+        if m["name"] in seen and m["kind"] == "namespace":
+            continue  # the same nested namespace reopened in another file
+        mem = _member(m)
+        if namespace:
+            mem["path"] = m["path"]
+        seen[m["name"]] = mem
+        members.append(mem)
     out["members"] = members[:max_members]
     if len(members) > max_members:
         out["members_truncated"] = len(members) - max_members
 
-    if r["kind"] == "module":
+    if r["kind"] in ("module", "file", "program"):
         if r["path"].endswith("__init__.py"):
             prefix = r["qualname"] + "."
             subs = [x["module"] for x in con.execute(
@@ -450,9 +502,10 @@ def outline_impl(target: str, codebase: str | None = None,
         if o is not None:
             results.append(o)
     if not results:
-        raise KeyError(f"no Python module/class {target!r} in "
-                       f"{codebase or 'any codebase'} (try find_symbol, or "
-                       f"reindex if this index predates the ast layer)")
+        raise KeyError(f"no module/class/file/namespace {target!r} in "
+                       f"{codebase or 'any codebase'} (try find_symbol; reindex if this "
+                       f"index predates the ast layer; C/C++/Fortran need the "
+                       f"hep-index[cpp] extra)")
     return results
 
 
@@ -671,22 +724,27 @@ def call_graph_impl(name: str, codebase: str | None = None,
         try:
             if not _has_table(con, "py_calls"):
                 continue
-            if "." in name:
+            marks = ",".join("?" * len(_CALLABLE_KINDS))
+            if _qualified(name):
                 rows = _resolve_dotted(con, name, budget=[_RESOLVE_BUDGET])
                 if not rows:
                     rows = con.execute(
-                        f"SELECT {_API_COLS} FROM py_api WHERE qualname LIKE ?"
-                        " ORDER BY path, line LIMIT 10", ("%." + name,)).fetchall()
+                        f"SELECT {_API_COLS} FROM py_api WHERE (qualname LIKE ? OR"
+                        " qualname LIKE ?) ORDER BY path, line LIMIT 10",
+                        _suffix_patterns(name)).fetchall()
             else:
-                rows = con.execute(
-                    f"SELECT {_API_COLS} FROM py_api WHERE name = ? AND kind IN"
-                    " ('function', 'method', 'class', 'module') ORDER BY path, line"
-                    " LIMIT 10", (name,)).fetchall()
+                rows = con.execute(  # Fortran names are case-insensitive
+                    f"SELECT {_API_COLS} FROM py_api WHERE (name = ? OR"
+                    " (lang = 'Fortran' AND name = ? COLLATE NOCASE)) AND kind IN"
+                    f" ({marks}) ORDER BY path, line LIMIT 10",
+                    (name, name, *_CALLABLE_KINDS)).fetchall()
             for r in rows:
                 q = r["qualname"]
                 res = {"codebase": e.id, "qualname": q, "kind": r["kind"],
                        "path": str(root / r["path"]), "line": r["line"],
-                       "signature": r["signature"]}
+                       "language": r["lang"], "signature": r["signature"]}
+                if r["defined_at"]:
+                    res["defined_at"] = str(root / r["defined_at"])
                 if direction in ("both", "calls"):
                     callees: dict[str, dict] = {}
                     for c in con.execute("SELECT callee, target, line FROM"
@@ -707,25 +765,40 @@ def call_graph_impl(name: str, codebase: str | None = None,
                         for c in con.execute(
                             "SELECT * FROM py_calls WHERE target = ? ORDER BY"
                             " caller, line LIMIT ?", (q, max_results))]
-                    if r["kind"] == "method":  # x.meth() with unknown x
+                    if r["kind"] == "method":  # x.meth() / p->meth() / x%meth()
+                        nm = r["name"]
                         poss = con.execute(
                             "SELECT * FROM py_calls WHERE name = ? AND target != ?"
-                            " AND callee LIKE ? AND (target = '' OR target NOT IN"
+                            " AND (callee LIKE ? OR callee LIKE ? OR callee LIKE ?"
+                            " ESCAPE '\\') AND (target = '' OR target NOT IN"
                             " (SELECT qualname FROM py_api)) ORDER BY caller, line",
-                            (r["name"], q, "%." + r["name"])).fetchall()
-                        if poss:
-                            res["n_possible_callers"] = len(poss)
-                            res["possible_callers"] = [
-                                {"caller": c["caller"], "callee": c["callee"],
-                                 "path": str(root / c["path"]), "line": c["line"]}
-                                for c in poss[:max_results]]
+                            (nm, q, "%." + nm, "%->" + nm, "%\\%" + nm)).fetchall()
+                    else:
+                        poss = []
+                    if r["lang"] == "Fortran" and r["kind"] in ("subroutine", "function"):
+                        # calls through a generic interface listing this procedure
+                        for itf in con.execute(
+                                "SELECT qualname, value FROM py_api WHERE kind ="
+                                " 'interface' AND parent = ?", (r["parent"],)):
+                            procs = [x.strip().lower() for x in itf["value"].split(",")]
+                            if r["name"].lower() in procs:
+                                poss += con.execute(
+                                    "SELECT * FROM py_calls WHERE target = ? ORDER BY"
+                                    " caller, line", (itf["qualname"],)).fetchall()
+                    if poss:
+                        res["n_possible_callers"] = len(poss)
+                        res["possible_callers"] = [
+                            {"caller": c["caller"], "callee": c["callee"],
+                             "path": str(root / c["path"]), "line": c["line"]}
+                            for c in poss[:max_results]]
                 out.append(res)
         finally:
             con.close()
     if not out:
-        raise KeyError(f"no Python function/method/class {name!r} in "
-                       f"{codebase or 'any codebase'} (try find_symbol, or "
-                       f"reindex if this index predates the call graph)")
+        raise KeyError(f"no function/method/class/subroutine {name!r} in "
+                       f"{codebase or 'any codebase'} (try find_symbol; reindex if this "
+                       f"index predates the call graph; C/C++/Fortran need the "
+                       f"hep-index[cpp] extra)")
     return out
 
 
@@ -939,17 +1012,23 @@ def create_mcp_server() -> FastMCP:
         """Look up a class/function/variable symbol via the symbol index.
 
         `name` is matched exactly first, then as a substring if nothing
-        matched exactly. A dotted name ("pkg.mod.Class.method",
-        "Class.method", or a re-export like "pkg.Name") is resolved against
-        Python qualified names, following imports. `codebase` is an
-        optional id or bare name (omit to search all); `kind` filters by
-        kind: Python uses "module", "class", "function", "method",
-        "variable", "attribute", "instance_attribute" (self.x set in a
-        method); other languages use ctags kinds (e.g.
-        "class", "function", "member"). Returns {codebase, name, kind, path,
-        line, language, signature}; Python hits also carry qualname,
-        summary (docstring first paragraph), and bases/decorators/value
-        (full literal constant) when present. If a codebase has no index yet, falls back to a whole-word
+        matched exactly. A qualified name is resolved against qualified
+        names: Python dotted ("pkg.mod.Class.method", "Class.method", a
+        re-export like "pkg.Name", following imports) or C/C++/Fortran
+        scoped ("ns::Class::method", "Class::method", "Module::Subroutine").
+        `codebase` is an optional id or bare name (omit to search all);
+        `kind` filters by kind: Python uses "module", "class", "function",
+        "method", "variable", "attribute", "instance_attribute" (self.x set
+        in a method); C/C++ "namespace", "class", "struct", "union", "enum",
+        "function", "method", "attribute", "variable", "typedef", "macro";
+        Fortran "module", "program", "subroutine", "function", "type",
+        "interface", "variable", "attribute", "method"; files that could not
+        be parsed keep ctags kinds (e.g. "member", "prototype"). Returns
+        {codebase, name, kind, path, line, language, signature}; parsed hits
+        also carry qualname, summary (doc comment/docstring first
+        paragraph), and bases/decorators/value when present; a C/C++
+        function declared in one place and defined in another is one hit at
+        the declaration with `defined_at` = "path:first-last" of its body. If a codebase has no index yet, falls back to a whole-word
         ripgrep and returns grep-shaped hits {codebase, path, line_no, text}.
 
         Example: find_symbol("Kinematics", codebase="atlas", kind="class") ->
@@ -992,12 +1071,16 @@ def create_mcp_server() -> FastMCP:
     def outline(target: str, codebase: str | None = None,
                 include_private: bool = False,
                 max_members: int = 200) -> list[dict]:
-        """API outline of a Python package, module, or class, without reading source.
+        """API outline of a package, module, class, namespace or source file, without reading source.
 
-        `target` is a dotted name ("bsmart", "bsmart.scans.MCMC",
-        "bsmart.scans.MCMC.NewScan"), a unique dotted suffix ("MCMC.NewScan"),
-        a re-exported name ("pkg.Name" resolved through imports), or a file
-        path relative to the codebase root. Returns one dict per matching
+        Python, C, C++ and Fortran. `target` is a qualified name
+        ("bsmart.scans.MCMC.NewScan", "Pythia8::Pythia", a Fortran module
+        such as "Control", case-insensitive), a unique suffix
+        ("MCMC.NewScan", "Pythia"), a re-exported Python name ("pkg.Name"
+        resolved through imports), or a file path relative to the codebase
+        root (for C/C++/Fortran: its top-level declarations, includes/uses).
+        A C++ namespace lists its members from every file that opens it
+        (each member with its path). Returns one dict per matching
         codebase: {codebase, qualname, kind, path, line, signature, doc,
         members[{name, kind, line, signature, summary, bases?, decorators?,
         value?}]} — `value` is the full source of a long literal constant
@@ -1007,9 +1090,11 @@ def create_mcp_server() -> FastMCP:
         packages submodules[{module, summary}]; for classes: bases and
         subclasses (classes naming it as a base — e.g. every plugin
         implementing an interface). A class's signature is its constructor
-        signature (from __init__ or dataclass fields). Private (_x) members
-        are hidden unless include_private=True; __all__ restricts module
-        members when declared.
+        signature (from __init__ or dataclass fields; C++: the first public
+        constructor). Private members (Python _x, C++ private:) are hidden
+        unless include_private=True; __all__ restricts module members when
+        declared. C/C++ members defined out of line carry `defined_at`;
+        "declaration_only" in decorators = no body found in the codebase.
 
         Example: outline("bsmart.scans.MCMC.NewScan") ->
             [{"qualname": "bsmart.scans.MCMC.NewScan", "kind": "class",
@@ -1025,20 +1110,27 @@ def create_mcp_server() -> FastMCP:
     @mcp.tool()
     def call_graph(name: str, codebase: str | None = None,
                    direction: str = "both", max_results: int = 50) -> list[dict]:
-        """Static call graph of a Python function, method or class: what it calls
-        and who calls it. Use it to see how an API is driven in practice.
+        """Static call graph of a function, method, class or Fortran subroutine
+        (Python, C, C++, Fortran): what it calls and who calls it. Use it to
+        see how an API is driven in practice.
 
-        `name` is a qualified/dotted name ("bsmart.HEPRun.HEPRun.run_batch",
-        "core.Scan.run") or a bare name (all definitions, max 10).
+        `name` is a qualified name ("bsmart.HEPRun.HEPRun.run_batch",
+        "core.Scan.run", "Pythia8::Pythia::next", "SPheno::CalculateSpectrum")
+        or a bare name (all definitions, max 10; Fortran case-insensitive).
         `direction` is "both" (default), "calls" or "callers". Returns one
         dict per definition: {codebase, qualname, kind, path, line,
         signature, calls[{callee, target?, line, n}], called_by[{caller,
         callee, path, line}]} — `target` is the resolved definition
         (imports, re-exports, self.method() through base classes; external
         ones like "numpy.array" kept). Calling a class = constructing it.
-        For methods, possible_callers lists `x.meth()` calls whose receiver
-        type is unknown statically (e.g. self.RunManager.run_batch) — likely
-        but unverified, n_possible_callers gives the total.
+        For methods, possible_callers lists `x.meth()` / `p->meth()` /
+        `x%meth()` calls whose receiver type is unknown statically (e.g.
+        self.RunManager.run_batch) — likely but unverified,
+        n_possible_callers gives the total; for a Fortran procedure, calls
+        through a generic interface that lists it are possible callers too.
+        C/C++ calls resolve through enclosing namespaces, the caller's class
+        and its bases; Fortran through internal procedures, used modules and
+        external procedures. Syntax only: macros are not expanded.
 
         Example: call_graph("run_batch", codebase="bsmart", direction="callers")
             -> [{"qualname": "bsmart.HEPRun.HEPRun.run_batch", "called_by": [],

@@ -42,11 +42,14 @@ class PyApiRow:
     bases: list[str] = field(default_factory=list)
     decorators: list[str] = field(default_factory=list)
     value: str = ""        # full source of a literal variable value (untruncated)
+    lang: str = "Python"   # Python | C | C++ | Fortran (tsast rows share the table)
+    defined_at: str = ""   # C/C++ declaration whose body is elsewhere: "path:l1-l2"
 
     def as_tuple(self) -> tuple:
         return (self.qualname, self.name, self.kind, self.path, self.line,
                 self.end_line, self.parent, self.signature, self.doc,
-                json.dumps(self.bases), json.dumps(self.decorators), self.value)
+                json.dumps(self.bases), json.dumps(self.decorators), self.value,
+                self.lang, self.defined_at)
 
 
 @dataclass

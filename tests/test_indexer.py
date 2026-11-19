@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from hep_index import tsast
 from hep_index.indexer import DEFAULT_EXCLUDES, IndexStats, build_index
 from hep_index.registry import CodebaseEntry, index_dir
 
@@ -99,16 +100,17 @@ def test_index_files_schema_symbols_excludes(entry, env):
 def test_degraded_mode_missing_ctags(entry, env):
     stats = build_index(entry, ctags_bin="/nonexistent/ctags")
     assert stats.ctags_used is False
-    # no C++ symbols, but Python still comes from the ast pass
-    assert stats.n_symbols == 2
+    # Python still comes from the ast pass; C++ only with the tree-sitter extra
+    cpp = {"simulate", "readout"} if tsast.available() else set()
+    assert stats.n_symbols == 2 + len(cpp)
     con = _db(entry)
     assert {r[0] for r in con.execute("SELECT name FROM symbols")} == \
-        {"alpha", "Beta"}
+        {"alpha", "Beta"} | cpp
     assert con.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 3
     con.close()
     meta = json.loads((index_dir(entry) / "meta.json").read_text())
     assert meta["ctags_used"] is False
-    assert meta["n_symbols"] == 2
+    assert meta["n_symbols"] == 2 + len(cpp)
 
 
 def test_stats_fields_git(entry, env):
