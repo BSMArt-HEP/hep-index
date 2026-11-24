@@ -67,6 +67,28 @@ def list_codebases_impl() -> list[dict]:
     return entries
 
 
+def _rg_in_root(root: Path, patterns: list[str], args: list[str]
+                ) -> list[tuple[str, int, str]]:
+    """rg run from `root` (so anchored globs like 'Eigen/**' apply), honouring
+    the codebase's exclude globs: they prune rg's walk, and every hit is then
+    re-checked with the indexer's own rule (fnmatch semantics differ from rg's
+    gitignore globs). Returns (absolute path, line, text)."""
+    cmd = (["rg", "--no-heading", "-n", "--max-count", "5"] + args
+           + [a for p in patterns for a in ("-g", "!" + p)] + ["--", "."])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                          cwd=root)
+    if proc.returncode not in (0, 1):  # 1 = no hits, 2 = bad regex/usage
+        raise ValueError(f"rg failed in {root}: {proc.stderr.strip()}")
+    hits = []
+    for line in proc.stdout.splitlines():
+        rel, line_no, text = line.split(":", 2)
+        rel = os.path.normpath(rel)
+        if indexer.is_excluded_path(rel, patterns):
+            continue
+        hits.append((str(root / rel), int(line_no), text))
+    return hits
+
+
 def search_code_impl(query: str, codebase: str | None = None,
                      glob: str | None = None, max_results: int = 50) -> list[dict]:
     hits: list[dict] = []
@@ -74,17 +96,13 @@ def search_code_impl(query: str, codebase: str | None = None,
         root = Path(e.path)
         if not root.is_dir():
             continue  # missing checkout: skip, don't fail the whole call
-        cmd = (["rg", "--no-heading", "-n", "--max-count", "5", "-e", query]
-               + (["-g", glob] if glob else []) + ["--", str(root)])
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if proc.returncode not in (0, 1):  # 1 = no hits, 2 = bad regex/usage
-            raise ValueError(f"rg failed on {e.id}: {proc.stderr.strip()}")
-        for line in proc.stdout.splitlines():
-            rel, line_no, text = line.split(":", 2)
+        found = _rg_in_root(root, indexer.entry_excludes(e),
+                            ["-e", query] + (["-g", glob] if glob else []))
+        for path, line_no, text in found:
             hits.append({
                 "codebase": e.id,
-                "path": str(Path(rel)),
-                "line_no": int(line_no),
+                "path": path,
+                "line_no": line_no,
                 "text": text,
             })
             if len(hits) >= max_results:
@@ -121,20 +139,10 @@ def _db_symbols(root: Path, entry: registry.CodebaseEntry, name: str,
         con.close()
 
 
-def _rg_word_search(root: Path, name: str, limit: int) -> list[tuple[str, int, str]]:
+def _rg_word_search(root: Path, name: str, limit: int,
+                    patterns: list[str] | None = None) -> list[tuple[str, int, str]]:
     pattern = rf"\b{re.escape(name)}\b"
-    proc = subprocess.run(
-        ["rg", "--no-heading", "-n", "--max-count", "5", pattern, str(root)],
-        capture_output=True, text=True, timeout=60)
-    if proc.returncode not in (0, 1):
-        raise ValueError(f"rg failed: {proc.stderr.strip()}")
-    hits = []
-    for line in proc.stdout.splitlines():
-        rel, line_no, text = line.split(":", 2)
-        hits.append((str(Path(rel)), int(line_no), text))
-        if len(hits) >= limit:
-            break
-    return hits
+    return _rg_in_root(root, patterns or [], ["-e", pattern])[:limit]
 
 
 # ------------------------------------------------------------- python ast layer
@@ -323,7 +331,8 @@ def find_symbol_impl(name: str, codebase: str | None = None,
         else:
             # no index.db or empty symbols table: rg word-search fallback
             for path, line_no, text in _rg_word_search(
-                    root, name, max_results - len(results)):
+                    root, name, max_results - len(results),
+                    indexer.entry_excludes(e)):
                 results.append({
                     "codebase": e.id, "path": path, "line_no": line_no, "text": text,
                 })

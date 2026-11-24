@@ -115,7 +115,11 @@ def read_file_impl(path: str, offset: int = 1, limit: int = 200) -> dict
 - `search_code_impl` — regex via `rg --no-heading -n --max-count 5 QUERY` per
   resolved root (rg exit code 1 = no hits, NOT an error; 2 = raise ValueError).
   `codebase` selector uses `registry.resolve` (None → ALL codebases). `glob`
-  passed to rg via `-g`. Hit: `{codebase, path (absolute), line_no, text}`.
+  passed to rg via `-g`. rg runs from the codebase root and honours the same
+  excludes as the indexer (DEFAULT_EXCLUDES + `entry.exclude`): they prune rg's
+  walk (`-g !GLOB`), and each hit is re-checked with the indexer's fnmatch rule
+  on the path and its parent dirs (also for the find_symbol rg fallback).
+  Hit: `{codebase, path (absolute), line_no, text}`.
   Skip codebases whose path is missing (don't fail the whole call).
 - `find_symbol_impl` — per resolved entry: open its index.db; exact `name = ?`
   first, then substring `name LIKE '%..%'` if no exact hits; optional `kind`

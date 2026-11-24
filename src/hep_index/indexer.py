@@ -55,6 +55,19 @@ def _is_excluded(rel: str, name: str, patterns: list[str]) -> bool:
                for pat in patterns)
 
 
+def entry_excludes(entry: CodebaseEntry) -> list[str]:
+    """The exclude globs the indexer applies to `entry` (defaults + its own)."""
+    return DEFAULT_EXCLUDES + list(entry.exclude)
+
+
+def is_excluded_path(rel: str, patterns: list[str]) -> bool:
+    """True when `rel` (relative to the codebase root) or one of its parent
+    directories matches an exclude glob: exactly the files _walk_files skips."""
+    parts = PurePosixPath(Path(rel).as_posix()).parts
+    return any(_is_excluded("/".join(parts[:i]), parts[i - 1], patterns)
+               for i in range(1, len(parts) + 1))
+
+
 def _walk_files(root: Path, patterns: list[str]):
     """os.walk with excluded dirs pruned; yields (rel_posix, abs_path) sorted later."""
     found = []
@@ -245,7 +258,7 @@ def build_index(entry: CodebaseEntry, cache_root=None,
     shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True)
 
-    patterns = DEFAULT_EXCLUDES + list(entry.exclude)
+    patterns = entry_excludes(entry)
 
     # file manifest
     file_rows = []  # (rel_posix, size, language)

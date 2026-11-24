@@ -223,6 +223,40 @@ def test_search_max_results(two_codebases):
     assert len(search_code_impl("return", max_results=2)) == 2
 
 
+@pytest.fixture
+def excluded_codebase(env):
+    """Codebase whose root sits under a dir named like an exclude glob
+    ('build'), with anchored (Eigen/**) and name (SCRAP) excludes."""
+    files = {"src/a.cc": "marker\n",
+             "include/Eigen/core.h": "marker\n",   # anchored glob
+             "include/Eigenx.h": "marker\n",       # not under Eigen/
+             "deep/SCRAP/x.cc": "marker\n",        # bare-name glob, nested
+             "sub/build/b.cc": "marker\n",         # DEFAULT_EXCLUDES 'build'
+             "tool.pyc": "marker\n"}               # DEFAULT_EXCLUDES '*.pyc'
+    entry = make_codebase(env / "build", "ha", "1.0", files)
+    entry.exclude = ["include/Eigen/**", "SCRAP"]
+    registry.add_entry(entry)
+    write_index(entry, [])  # empty symbols table -> find_symbol rg fallback
+    return entry
+
+
+def test_search_honours_excludes(excluded_codebase):
+    root = Path(excluded_codebase.path)
+    hits = search_code_impl("marker", codebase="ha")
+    assert sorted(h["path"] for h in hits) == sorted(
+        [str(root / "src/a.cc"), str(root / "include/Eigenx.h")])
+
+
+def test_search_excludes_with_user_glob(excluded_codebase):
+    hits = search_code_impl("marker", codebase="ha", glob="*.h")
+    assert [Path(h["path"]).name for h in hits] == ["Eigenx.h"]
+
+
+def test_find_symbol_fallback_honours_excludes(excluded_codebase):
+    hits = find_symbol_impl("marker", codebase="ha")
+    assert sorted(Path(h["path"]).name for h in hits) == ["Eigenx.h", "a.cc"]
+
+
 def test_search_bad_regex_raises(two_codebases):
     with pytest.raises(ValueError):
         search_code_impl("[")
